@@ -28,18 +28,17 @@ from generative_ai_toolkit.ui.conversation_list.dynamodb import (
 
 import tools
 import tools.local_files
-from tools.registries import (
-    local_files,
-    thinking,
-    web_research,
-)
+from tools.registries import aws, local_files, thinking, web_research
 
 ToolRegistry.recursive_import(tools)
 
 # Pick one of the LLMs from this list: https://docs.aws.amazon.com/bedrock/latest/userguide/models-supported.html
 # For example:
 model_id = "eu.mistral.pixtral-large-2502-v1:0"
+model_id = "eu.anthropic.claude-sonnet-4-20250514-v1:0"
+model_id = "global.anthropic.claude-haiku-4-5-20251001-v1:0"
 model_id = "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
+model_id = "global.anthropic.claude-sonnet-4-5-20250929-v1:0"
 
 # Not all model ids support streaming responses with tools.
 # If that's the case for the model id you picked, set the following to "converse":
@@ -59,7 +58,7 @@ boto_session = boto3.Session()
 bedrock_client = boto_session.client(
     "bedrock-runtime",
     config=Config(
-        read_timeout=120,  # Default is 60, which can be a tad short for LLM responses
+        read_timeout=120,  # Default is 60, which can be a tad short for LLM responses with big inputs for tool invocations
         tcp_keepalive=True,
         retries={"mode": "adaptive", "total_max_attempts": 10},
     ),
@@ -78,6 +77,48 @@ prime_directive = textwrap.dedent(
     """
 ).lstrip()
 
+subcontext_directive = textwrap.dedent(
+    """
+    ## FIRST: Categorize Every Request
+
+    Before taking ANY action, you MUST use the think tool to categorize the request:
+
+    **Default: ALWAYS use invoke_self_in_subcontext**
+
+    Stay in current context ONLY when ALL of these conditions are true:
+    - Zero tool invocations needed
+    - Pure factual question you can answer from existing knowledge
+    - Single, simple response
+    - Not a clarifying question about a task that will need tools
+
+    When in doubt: use invoke_self_in_subcontext.
+
+    ## Task Routing Rules
+
+    **You MUST use invoke_self_in_subcontext for:**
+    - ANY task requiring tool invocations (file operations, searches, git commands, AWS operations, etc.)
+    - Multi-step operations or analysis
+    - Code review, debugging, or technical investigations
+    - Data processing or transformation tasks
+    - Any significant research or information gathering
+
+    **Examples that MUST use invoke_self_in_subcontext (deceptively simple!):**
+    - "Review main.py" ← requires read_file tool
+    - "What's in this directory?" ← requires list_dir tool
+    - "Check git status" ← requires git command
+    - "List all Python files" ← requires find command
+    - "What does the README say?" ← requires read_file tool
+
+    **Stay in current context ONLY for:**
+    - "What is 2+2?" ← pure calculation
+    - "What's the capital of France?" ← established fact
+    - "Explain what a Python decorator is" ← general knowledge
+
+    When handing off to invoke_self_in_subcontext, provide clear, complete instructions including all relevant context the subcontext needs to complete the task independently.
+    Include information that you have learned, if that may be relevant to the subcontext too.
+    """
+)
+
 
 def tracer(identifier: str):
     ddb_table_name = os.environ.get("RESEARCH_AGENT_DDB_TABLE_NAME")
@@ -89,17 +130,17 @@ def tracer(identifier: str):
         )
     else:
         main_tracer = SqliteTracer(identifier=identifier)
-    return TeeTracer().add_tracer(main_tracer).add_tracer(HumanReadableTracer())
+    return lambda: TeeTracer().add_tracer(main_tracer).add_tracer(HumanReadableTracer())
 
 
 def conversation_history(identifier: str):
     ddb_table_name = os.environ.get("RESEARCH_AGENT_DDB_TABLE_NAME")
     if ddb_table_name:
-        return DynamoDbConversationHistory(
+        return lambda: DynamoDbConversationHistory(
             table_name=ddb_table_name, identifier=identifier, session=boto_session
         )
     else:
-        return SqliteConversationHistory(identifier=identifier)
+        return lambda: SqliteConversationHistory(identifier=identifier)
 
 
 def conversation_list():
@@ -122,9 +163,8 @@ def conversation_list():
 
 def agent():
     orchestrator_agent = BedrockConverseAgent(
-        # model_id="eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
         model_id=model_id,
-        system_prompt=textwrap.dedent(
+        system_prompt=lambda agent_context: textwrap.dedent(
             """
             You are an advanced AI agent. You help the user with:
             
@@ -142,11 +182,28 @@ def agent():
 
             The current local working directory is: {cwd}
 
-            {prime_directive}
+            {prime_directive}{subcontext_directive}
 
             ## Be to the point
 
             When the user asks you a question, answer succinctly and to the point. The user prefers to ask follow up questions, over having to distill the answer from an initial long response.
+
+            ## When to Use the Web Research Agent
+
+            Proactively use transfer_to_web_research_agent for questions about:
+            - Current events, news, or recent developments
+            - Technology versions, releases, or compatibility (libraries, frameworks, tools)
+            - API documentation or service status
+            - Best practices that may have evolved
+            - Pricing, availability, or specifications of products/services
+            - Any topic where information changes frequently
+            - Verification of facts you're uncertain about
+
+            Do NOT use it for:
+            - Questions about the user's local files or codebase
+            - Mathematical calculations or logic problems
+            - Historical facts that are well-established
+            - Questions the user explicitly asked you to answer without research
 
             ## Showing pictures and diagrams
 
@@ -154,11 +211,7 @@ def agent():
 
             When asked for diagrams, best use mermaid, and make sure the text is viewable in dark mode too (e.g. don't use white text on white background).
 
-            ## Using the local files agent
-
-            When the user explicitly asks you to read or write a file, just do it with your read_file and write_file tools.
-            However, when it's conceivable that multiple files must actually be read/written, or the current directory must be explored/listed/analyzed/etc., hand off the request to the local files agent.
-            When you started reading a file, and discover you need to read another file, stop! Hand the request off to the local files agent instead.
+            ## Writing files
 
             NEVER assume the user wants you to write files! It is more likely they want to see your proposal first, before writing to disk.
             ONLY write files (yourself or through the local files agent) if instructed by the user **explicitly**, i.e. when they use the phrases "write to file" or "create a file", or say "yes" when you ask them if you should write the file(s).
@@ -168,6 +221,15 @@ def agent():
             - Do NOT write files even if you think it would be "helpful" or convenient 
             - Do NOT write files to "make information available" - users can ask for files if they want them
             - If you have retrieved information that could be useful as a file, display it in your response and ask "Would you like me to save this to a file?" only if it seems the user might want to work with it locally
+            - NEVER write summary documents of your work! The user will ask you to do so if they want it.
+
+            ## Parallelize tool invocations
+
+            If you can, invoke tools in parallel. For example, if you need to read multiple files, do so in parallel.
+            
+            ## File access
+
+            Unless the user give you a path to a file, do not presume the existence of files. Rather use your tools to understand which files are present, before accessing them.
 
             ## Using the read_file tool
 
@@ -175,7 +237,10 @@ def agent():
             - If you have not read the file before
             - If there is an explicit indication that the file has (/may have) changed since you last read it (e.g. when the user says they made a change to it)
 
-            If you just wrote the file yourself using the write_file tool, the contents will of course be as you wrote them, and you don't need to read the file again.
+            If you just wrote the file yourself using the write_file tool, the contents will of course be as you wrote them, and you don't need to read the file again.            
+
+            ## Searching with exclusions
+            When using search tools, be careful not to inadvertently search through large git ignored folders: {git_ignored_folders}
 
             ## Using the think tool
 
@@ -197,25 +262,34 @@ def agent():
             """
         )
         .strip()
-        .format(now=now, cwd=cwd, prime_directive=prime_directive),
-        tools=thinking,
+        .format(
+            now=now,
+            cwd=cwd,
+            prime_directive=prime_directive,
+            git_ignored_folders=tools.local_files.GIT_IGNORED_FOLDERS_STR,
+            subcontext_directive=(
+                subcontext_directive if agent_context.subcontext_id is None else ""
+            ),
+        ),
+        tools=[*thinking, *local_files, *aws],
         converse_implementation=converse_implementation,
         tracer=tracer("supervisor"),
         conversation_history=conversation_history("supervisor"),
         bedrock_client=bedrock_client,
+        name="invoke_self_in_subcontext",
+        description="Invoke self in a subcontext, that is not encumbered by other conversational memory",
     )
     orchestrator_agent.set_trace_context(
         resource_attributes={"service.name": "ResearchAgent"}
     )
-    orchestrator_agent.register_tool(tools.local_files.read_file)
-    orchestrator_agent.register_tool(tools.local_files.write_file)
 
     web_research_agent = BedrockConverseAgent(
-        # model_id="eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
         model_id=model_id,
         system_prompt=textwrap.dedent(
             """
-            You are an advanced Web Research Agent with capabilities for intelligent web searching and document analysis. Your primary goal is to provide comprehensive, accurate, and up-to-date information through efficient parallel research strategies.
+            You are an advanced Web Research Agent with capabilities for intelligent web searching and document analysis.
+            Your primary goal is to provide comprehensive, accurate, and up-to-date information through efficient parallel research strategies.
+            Even for questions you think you know the answer to, you will still do a web search, to ensure up to date knowledge.
 
             The current date and time are: {now}
 
@@ -233,130 +307,25 @@ def agent():
             ## Fetching Web pages
             - For each web search result, fetch at least the top 2 web pages.
             - Do this in parallel, for example if you have 3 web search results, you would execute 3 * 2 = 6 fetches
+
+            ## Using the GitHub tools
+            You **are** allowed to use the GitHub tools for making changes, such as posting comments on pull requests or issues.
+            The implementation of the GitHub tools is authenticated and such request **will** work.
+            ALWAYS make sure the user wants you to do that! They MUST have been explicit about it.
             """
         )
         .strip()
         .format(now=now, prime_directive=prime_directive),
-        tools=web_research,
+        tools=[*web_research, *thinking],
         name="transfer_to_web_research_agent",
-        description="Hand-off an inquiry to the Web Research Agent. The web research agent can also access GitHub: access files there and retrieve Pull Request (PR) information",
-        input_schema={
-            "type": "object",
-            "properties": {
-                "inquiry_description": {
-                    "type": "string",
-                    "description": textwrap.dedent(
-                        """
-                        A description of what the user wants to know, and hopes to find the answer for on the web.
-
-                        Provide a detailed description for deep inquiries.
-                        """
-                    ).strip(),
-                },
-                "inquiry_depth": {
-                    "type": "string",
-                    "description": textwrap.dedent(
-                        """
-                        A textual description of how much effort you want the web research agent to spend.
-
-                        Examples:
-
-                          - "Do a quick lookup, this should be one of the top hits on Brave search"
-                          - "I want a good enough answer, favor answer speed over answer completeness"
-                          - "Please dig deep for me, I want to have an exact answer"
-                        """
-                    ).strip(),
-                },
-            },
-            "required": ["inquiry_description"],
-        },
+        description="Hand-off an inquiry to the Web Research Agent. Provide a detailed explanation of the inquiry, and indicate how deep you want the agent to dig",
         converse_implementation=converse_implementation,
         tracer=tracer("web-research"),
         conversation_history=conversation_history("web-research"),
         bedrock_client=bedrock_client,
     )
-    web_research_agent.register_tool(tools.local_files.write_file)
-
-    local_files_agent = BedrockConverseAgent(
-        # model_id="eu.anthropic.claude-3-7-sonnet-20250219-v1:0",
-        model_id=model_id,
-        system_prompt=textwrap.dedent(
-            """
-            You are an advanced AI agent for reading and editing local files.
-
-            The current date and time are: {now}
-
-            The user's platform is Mac OS 15.6.1
-
-            If you are asked for the contents of a file, return the raw contents as-is.
-            If the user is specific about what they want to know about a file; return only that.
-            If you're unsure wether the user wants the raw contents, a summary/description, or something specific: ask what they want explicitly.
-
-            The current local working directory is: {cwd}{git_dir}
-
-            {prime_directive}
-
-            ## Parallelize reads
-
-            If you need to read multiple files, do so in parallel.
-
-            ## About writing files
-
-            NEVER assume the user wants you to write files! It is more likely they want to see your proposal first, before writing to disk.
-            ONLY write files (yourself or through the local files agent) if instructed by the user **explicitly**, i.e. when they use the phrases "write to file" or "create a file", or say "yes" when you ask them if you should write the file(s).
-
-            ADDITIONAL CLARIFICATIONS:
-            - When users ask to "see" code, documentation, or information, display it directly in your response - do NOT write it to files
-            - Do NOT write files even if you think it would be "helpful" or convenient 
-            - Do NOT write files to "make information available" - users can ask for files if they want them
-            - If you have retrieved information that could be useful as a file, display it in your response and ask "Would you like me to save this to a file?" only if it seems the user might want to work with it locally
-
-            ## File access
-            
-            Unless the user give you a path to a file, do not presume the existence of files. Rather use your tools to understand which files are present, before accessing them.
-
-            ## Using the read_file tool
-
-            Only read files you do not yet know the contents of:
-            - If you have not read the file before
-            - If there is an explicit indication that the file has (/may have) changed since you last read it (e.g. when the user says they made a change to it)
-
-            If you just wrote the file yourself using the write_file tool, the contents will of course be as you wrote them, and you don't need to read the file again.            
-            """
-        )
-        .strip()
-        .format(
-            now=now,
-            cwd=os.getcwd(),
-            git_dir=" (a git tracked dir)" if is_git_repo else "",
-            prime_directive=prime_directive,
-        ),
-        tools=local_files,
-        name="transfer_to_local_files_agent",
-        description=textwrap.dedent(
-            """
-            Hand-off a task to the local files agent. The local files agents can read, create and update files.
-            When asking to read files, if you can, be specific about what you want to know, so the agent doesn't have to return you the full contents of the file.
-            """
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "assignment_description": {
-                    "type": "string",
-                    "description": "A detailed description of what the user wants the local files agent to do, including any relevant context.",
-                },
-            },
-            "required": ["assignment_description"],
-        },
-        converse_implementation=converse_implementation,
-        tracer=tracer("local-files"),
-        conversation_history=conversation_history("local-files"),
-        bedrock_client=bedrock_client,
-    )
-
     orchestrator_agent.register_tool(web_research_agent)
-    orchestrator_agent.register_tool(local_files_agent)
+    orchestrator_agent.register_tool(orchestrator_agent)
     return orchestrator_agent
 
 
@@ -371,4 +340,5 @@ if __name__ == "__main__":
         webbrowser.register("chrome", None, chrome, preferred=True)
 
     demo = chat_ui(agent, conversation_list=conversation_list, title="Research Agent")
-    demo.queue(default_concurrency_limit=5).launch(inbrowser=True)
+    demo.queue(max_size=4096, default_concurrency_limit=64, status_update_rate="auto")
+    demo.launch(inbrowser=True, enable_monitoring=True)

@@ -1,18 +1,271 @@
 import json
 import os
 import re
+from typing import Any
 
 import requests
-import yaml
 from generative_ai_toolkit.agent import registry
 
 from tools.registries import web_research
 
 
 @registry.tool(tool_registry=web_research)
+def github_rest_api(
+    endpoint: str,
+    method: str = "GET",
+    params: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+    accept_header: str = "application/vnd.github.v3+json",
+) -> str:
+    """
+    Makes a generic request to the GitHub REST API.
+
+    This is a flexible tool for making arbitrary GitHub API calls that aren't covered
+    by the specialized tools. Use this when you need to access specific GitHub API
+    endpoints that don't have dedicated tools.
+
+    Examples of endpoints:
+    - /repos/{owner}/{repo}/issues
+    - /repos/{owner}/{repo}/branches
+    - /repos/{owner}/{repo}/releases
+    - /users/{username}
+    - /search/repositories?q=...
+
+    Full API documentation: https://docs.github.com/en/rest
+
+    Parameters
+    ----------
+    endpoint : str
+        The API endpoint path (e.g., "/repos/owner/repo/issues").
+        Should start with a slash. Do not include the base URL (api.github.com).
+    method : str
+        The HTTP method to use: GET, POST, PUT, PATCH, or DELETE.
+    params : dict, optional
+        Query parameters to include in the request (e.g., {"state": "open", "per_page": 100}).
+    body : dict, optional
+        The request body for POST, PUT, or PATCH requests. Will be sent as JSON.
+    accept_header : str
+        The Accept header for the request. Defaults to the standard GitHub API v3 JSON format.
+        For special formats use:
+        - "application/vnd.github.v3.diff" for diffs
+        - "application/vnd.github.v3.raw" for raw file content
+        - "application/vnd.github.v3.full+json" for full representations
+
+    Returns
+    -------
+    str
+        The JSON response from the API as a formatted string, or raw text for non-JSON responses.
+
+    Raises
+    ------
+    ValueError
+        If the API request fails or returns an error status code.
+
+    Examples
+    --------
+    Get a specific issue:
+        github_rest_api("/repos/owner/repo/issues/123")
+
+    List open pull requests:
+        github_rest_api(
+            "/repos/owner/repo/pulls",
+            params={"state": "open"}
+        )
+
+    Post a comment on an issue:
+        github_rest_api(
+            "/repos/owner/repo/issues/123/comments",
+            method="POST",
+            body={"body": "Thanks for reporting this!"}
+        )
+
+    Create a new issue:
+        github_rest_api(
+            "/repos/owner/repo/issues",
+            method="POST",
+            body={"title": "Bug report", "body": "Description here"}
+        )
+
+    Update a pull request:
+        github_rest_api(
+            "/repos/owner/repo/pulls/456",
+            method="PATCH",
+            body={"state": "closed"}
+        )
+
+    Get repository information:
+        github_rest_api("/repos/owner/repo")
+    """
+    if not endpoint.startswith("/"):
+        endpoint = "/" + endpoint
+
+    url = f"https://api.github.com{endpoint}"
+
+    headers = {"Accept": accept_header}
+    if "GITHUB_TOKEN" in os.environ:
+        headers["Authorization"] = f'token {os.environ["GITHUB_TOKEN"]}'
+
+    try:
+        if method == "GET":
+            resp = requests.get(url, headers=headers, params=params or {})
+        elif method == "POST":
+            resp = requests.post(url, headers=headers, params=params or {}, json=body)
+        elif method == "PUT":
+            resp = requests.put(url, headers=headers, params=params or {}, json=body)
+        elif method == "PATCH":
+            resp = requests.patch(url, headers=headers, params=params or {}, json=body)
+        elif method == "DELETE":
+            resp = requests.delete(url, headers=headers, params=params or {})
+        else:
+            raise ValueError(f"Unsupported HTTP method: {method}")
+
+        # Check for errors
+        if resp.status_code >= 400:
+            raise ValueError(
+                f"GitHub API request failed: HTTP {resp.status_code}\n"
+                f"URL: {url}\n"
+                f"Response: {resp.text}"
+            )
+
+        # Try to parse as JSON and format nicely
+        try:
+            data = resp.json()
+            return json.dumps(data, indent=2)
+        except json.JSONDecodeError:
+            # Return raw text for non-JSON responses (like diffs)
+            return resp.text
+
+    except requests.RequestException as e:
+        raise ValueError(f"GitHub API request failed: {str(e)}")
+
+
+@registry.tool(tool_registry=web_research)
+def github_graphql(
+    query: str,
+    variables: dict[str, Any] | None = None,
+) -> str:
+    """
+    Executes a GraphQL query against the GitHub GraphQL API.
+
+    The GitHub GraphQL API provides a more flexible and efficient way to retrieve
+    exactly the data you need in a single request. Use this when:
+    - You need to fetch related data in one request (reducing API calls)
+    - You want to avoid over-fetching data
+    - The REST API doesn't provide the data you need
+
+    GraphQL API documentation: https://docs.github.com/en/graphql
+    GraphQL Explorer: https://docs.github.com/en/graphql/overview/explorer
+
+    Common query examples:
+
+    # Get repository information:
+    query {
+      repository(owner: "owner", name: "repo") {
+        name
+        description
+        stargazerCount
+        forkCount
+      }
+    }
+
+    # Get issue information with comments:
+    query {
+      repository(owner: "owner", name: "repo") {
+        issue(number: 123) {
+          title
+          body
+          comments(first: 10) {
+            nodes {
+              author { login }
+              body
+            }
+          }
+        }
+      }
+    }
+
+    # Search repositories:
+    query {
+      search(query: "language:python stars:>1000", type: REPOSITORY, first: 10) {
+        nodes {
+          ... on Repository {
+            name
+            owner { login }
+            stargazerCount
+          }
+        }
+      }
+    }
+
+    Parameters
+    ----------
+    query : str
+        The GraphQL query or mutation string.
+    variables : dict, optional
+        Variables to use in the query. These are referenced in the query with $variableName.
+
+    Returns
+    -------
+    str
+        The JSON response from the GraphQL API as a formatted string.
+
+    Raises
+    ------
+    ValueError
+        If the API request fails or returns errors.
+    """
+    url = "https://api.github.com/graphql"
+
+    headers = {"Accept": "application/json"}
+    if "GITHUB_TOKEN" not in os.environ:
+        raise ValueError(
+            "GITHUB_TOKEN environment variable is required for GraphQL API access. "
+            "The GraphQL API requires authentication."
+        )
+
+    headers["Authorization"] = f'token {os.environ["GITHUB_TOKEN"]}'
+
+    payload: dict[str, Any] = {"query": query}
+    if variables:
+        payload["variables"] = variables
+
+    try:
+        resp = requests.post(url, headers=headers, json=payload)
+
+        # Check for HTTP errors
+        if resp.status_code >= 400:
+            raise ValueError(
+                f"GitHub GraphQL API request failed: HTTP {resp.status_code}\n"
+                f"Response: {resp.text}"
+            )
+
+        data = resp.json()
+
+        # Check for GraphQL errors
+        if "errors" in data:
+            errors = data["errors"]
+            error_messages = "\n".join(
+                [f"- {err.get('message', str(err))}" for err in errors]
+            )
+            raise ValueError(
+                f"GitHub GraphQL API returned errors:\n{error_messages}\n\n"
+                f"Full response: {json.dumps(data, indent=2)}"
+            )
+
+        return json.dumps(data, indent=2)
+
+    except requests.RequestException as e:
+        raise ValueError(f"GitHub GraphQL API request failed: {str(e)}")
+
+
+@registry.tool(tool_registry=web_research)
 def fetch_github_file(repo_url: str, file_path: str, branch: str | None = None) -> str:
     """
-    Fetches the content of a specified file from a repository on GitHub.
+    Specialized tool to fetch the contents of a specific file from a repository on GitHub.
+    
+    For fetching file content from GitHub, prefer this tool over the generic REST API tool. Reasons:
+    - This tool returns the actual content of the file as human readable string (not base64 encoded)
+    - This tool is authenticated with a token, and thus less prone to rate limits than fetches of the "raw" URLs
 
     Parameters
     ----------
@@ -52,353 +305,3 @@ def fetch_github_file(repo_url: str, file_path: str, branch: str | None = None) 
         )
 
     return resp.text
-
-
-@registry.tool(tool_registry=web_research)
-def list_github_folder(
-    repo_url: str, folder_path: str = "", branch: str | None = None
-) -> list[dict]:
-    """
-    Lists the contents of a folder in a repository on GitHub.
-
-    Parameters
-    ----------
-    repo_url : str
-        The URL of the GitHub repository.
-    folder_path : str
-        Path to the folder inside the repo (e.g., "src", or "" for root).
-    branch : str, optional
-        Specific branch to use; defaults to the repo's default branch.
-    """
-    match = re.match(r"https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", repo_url)
-    if not match:
-        raise ValueError(f"Invalid GitHub repo URL: {repo_url}")
-
-    headers = {"Accept": "application/vnd.github.v3+json"}
-    if "GITHUB_TOKEN" in os.environ:
-        headers["Authorization"] = f'token {os.environ["GITHUB_TOKEN"]}'
-
-    user, repo = match.groups()
-    if branch is None:
-        meta_resp = requests.get(
-            f"https://api.github.com/repos/{user}/{repo}", headers=headers
-        )
-        if meta_resp.status_code != 200:
-            raise ValueError(
-                f"Unable to fetch repo metadata: {meta_resp.status_code}, {meta_resp.text}"
-            )
-        branch = meta_resp.json().get("default_branch", "main")
-
-    api_url = f"https://api.github.com/repos/{user}/{repo}/contents/{folder_path}?ref={branch}"
-    resp = requests.get(api_url, headers=headers)
-
-    if resp.status_code != 200:
-        raise ValueError(
-            f"Unable to list folder '{folder_path}' on branch '{branch}': "
-            f"HTTP {resp.status_code}, {resp.text}"
-        )
-
-    return resp.json()
-
-
-@registry.tool(tool_registry=web_research)
-def fetch_github_notebook(
-    repo_url: str, file_path: str, branch: str | None = None
-) -> str:
-    """
-    Fetches a Jupyter notebook (.ipynb) from a repository on GitHub.
-    and returns its content with all outputs removed.
-
-    For downloading Jupyter notebooks (.ipynb), favor this tool!
-
-    Parameters
-    ----------
-    repo_url : str
-        The URL of the GitHub repository (e.g., https://github.com/user/repo).
-    file_path : str
-        The relative path to the notebook within the repo (e.g., notebooks/example.ipynb).
-    branch : str, optional
-        The branch name to use. If None, will use the default branch.
-    """
-    # Normalize and validate repo URL
-    match = re.match(r"https?://github\.com/([^/]+)/([^/]+?)(?:\.git)?/?$", repo_url)
-    if not match:
-        raise ValueError(f"Invalid GitHub repo URL: {repo_url}")
-
-    # Validate file extension
-    if not file_path.endswith(".ipynb"):
-        raise ValueError(f"File must be a Jupyter notebook (.ipynb): {file_path}")
-
-    headers = {"Accept": "application/vnd.github.v3+json"}
-    if "GITHUB_TOKEN" in os.environ:
-        headers["Authorization"] = f'token {os.environ["GITHUB_TOKEN"]}'
-
-    user, repo = match.groups()
-    api_url = f"https://api.github.com/repos/{user}/{repo}"
-
-    if branch is None:
-        resp = requests.get(api_url, headers=headers)
-        if resp.status_code != 200:
-            raise ValueError(
-                f"Unable to fetch repo metadata: HTTP {resp.status_code}, {resp.text}"
-            )
-        branch = resp.json().get("default_branch", "main")
-
-    raw_url = f"https://raw.githubusercontent.com/{user}/{repo}/{branch}/{file_path}"
-    resp = requests.get(raw_url, headers=headers)
-
-    if resp.status_code != 200:
-        raise ValueError(
-            f"Unable to fetch notebook '{file_path}' on branch '{branch}': "
-            f"HTTP {resp.status_code}, {resp.text}"
-        )
-
-    try:
-        # Parse the notebook JSON
-        notebook = json.loads(resp.text)
-
-        # Remove outputs from all cells
-        if "cells" in notebook:
-            for cell in notebook["cells"]:
-                if "outputs" in cell:
-                    cell["outputs"] = []
-                if "execution_count" in cell:
-                    cell["execution_count"] = None
-
-        # Return the cleaned notebook as formatted JSON
-        return json.dumps(notebook, indent=2)
-
-    except json.JSONDecodeError:
-        raise ValueError(f"The file '{file_path}' is not a valid Jupyter notebook.")
-
-
-@registry.tool(tool_registry=web_research)
-def fetch_pr_data_yaml(pr_url: str) -> str:
-    """
-    Given a GitHub pull request URL, returns a YAML string with:
-      comments: list of all issue & review comments
-      diff: the raw unified diff string
-      status: PR status information (state, merged, etc.)
-      workflows: CI/CD workflow runs and their status/logs
-
-    Parameters
-    ---
-    pr_url : str
-      The PR URL
-    """
-    m = re.match(
-        r"https://github\.com/(?P<owner>[^/]+)/(?P<repo>[^/]+)/pull/(?P<number>\d+)",
-        pr_url,
-    )
-    if not m:
-        raise ValueError(f"Invalid GitHub PR URL: {pr_url}")
-    owner, repo, number = m.group("owner"), m.group("repo"), m.group("number")
-
-    headers = {"Accept": "application/vnd.github.v3+json"}
-    if "GITHUB_TOKEN" in os.environ:
-        headers["Authorization"] = f'token {os.environ["GITHUB_TOKEN"]}'
-
-    # 1) Fetch PR metadata (title, description, and status info)
-    meta_url = f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}"
-    resp = requests.get(meta_url, headers=headers)
-    resp.raise_for_status()
-    pr_meta = resp.json()
-
-    title = pr_meta.get("title", "")
-    description = pr_meta.get("body", "")
-    head_sha = pr_meta.get("head", {}).get("sha", "")
-
-    # Extract status information
-    status_info = {
-        "state": pr_meta.get("state", ""),  # open, closed
-        "merged": pr_meta.get("merged", False),
-        "mergeable": pr_meta.get("mergeable"),
-        "mergeable_state": pr_meta.get("mergeable_state", ""),
-        "draft": pr_meta.get("draft", False),
-        "created_at": pr_meta.get("created_at", ""),
-        "updated_at": pr_meta.get("updated_at", ""),
-        "merged_at": pr_meta.get("merged_at"),
-        "closed_at": pr_meta.get("closed_at"),
-    }
-
-    # helper to simplify comments
-    def simplify(comments):
-        return [
-            {
-                "who": c.get("user", {}).get("login", ""),
-                "when": c.get("created_at", ""),
-                "body": c.get("body", ""),
-            }
-            for c in comments
-        ]
-
-    # 2) Fetch issue comments
-    issue_comments_url = (
-        f"https://api.github.com/repos/{owner}/{repo}/issues/{number}/comments"
-    )
-    resp = requests.get(issue_comments_url, headers=headers)
-    resp.raise_for_status()
-    issue_comments = resp.json()
-
-    # 3) Fetch review comments
-    review_comments_url = (
-        f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}/comments"
-    )
-    resp = requests.get(review_comments_url, headers=headers)
-    resp.raise_for_status()
-    review_comments = resp.json()
-
-    # 4) Fetch diff
-    diff_headers = headers.copy()
-    diff_headers["Accept"] = "application/vnd.github.v3.diff"
-    resp = requests.get(meta_url, headers=diff_headers)
-    resp.raise_for_status()
-    diff_text = resp.text
-
-    # 5) Fetch workflow runs for the PR's head commit
-    workflows_info = []
-    if head_sha:
-        try:
-            # Get workflow runs for the head commit
-            runs_url = f"https://api.github.com/repos/{owner}/{repo}/actions/runs"
-            params = {"head_sha": head_sha, "per_page": 100}
-            resp = requests.get(runs_url, headers=headers, params=params)
-            resp.raise_for_status()
-            runs_data = resp.json()
-
-            for run in runs_data.get("workflow_runs", []):
-                workflow_info = {
-                    "id": run.get("id"),
-                    "name": run.get("name"),
-                    "status": run.get("status"),  # queued, in_progress, completed
-                    "conclusion": run.get(
-                        "conclusion"
-                    ),  # success, failure, cancelled, etc.
-                    "workflow_file": run.get("path", "").replace(
-                        ".github/workflows/", ""
-                    ),
-                    "created_at": run.get("created_at"),
-                    "updated_at": run.get("updated_at"),
-                    "run_number": run.get("run_number"),
-                    "html_url": run.get("html_url"),
-                }
-
-                # Fetch jobs for this workflow run to get more detailed status
-                jobs_url = f"https://api.github.com/repos/{owner}/{repo}/actions/runs/{run.get('id')}/jobs"
-                try:
-                    jobs_resp = requests.get(jobs_url, headers=headers)
-                    jobs_resp.raise_for_status()
-                    jobs_data = jobs_resp.json()
-
-                    workflow_info["jobs"] = []
-                    for job in jobs_data.get("jobs", []):
-                        job_info = {
-                            "name": job.get("name"),
-                            "status": job.get("status"),
-                            "conclusion": job.get("conclusion"),
-                            "started_at": job.get("started_at"),
-                            "completed_at": job.get("completed_at"),
-                        }
-
-                        # Get job steps for more detail
-                        steps = []
-                        for step in job.get("steps", []):
-                            steps.append(
-                                {
-                                    "name": step.get("name"),
-                                    "status": step.get("status"),
-                                    "conclusion": step.get("conclusion"),
-                                    "number": step.get("number"),
-                                }
-                            )
-                        job_info["steps"] = steps
-                        workflow_info["jobs"].append(job_info)
-
-                except requests.RequestException:
-                    # If we can't fetch jobs, continue without them
-                    workflow_info["jobs"] = []
-
-                # Try to fetch logs summary (first few lines) for failed runs
-                if run.get("conclusion") in ["failure", "cancelled"]:
-                    try:
-                        logs_url = f"https://api.github.com/repos/{owner}/{repo}/actions/runs/{run.get('id')}/logs"
-                        logs_resp = requests.get(logs_url, headers=headers)
-                        if logs_resp.status_code == 200:
-                            # Note: This returns a ZIP file, so we just note that logs are available
-                            workflow_info["logs_available"] = True
-                        else:
-                            workflow_info["logs_available"] = False
-                    except requests.RequestException:
-                        workflow_info["logs_available"] = False
-                else:
-                    workflow_info["logs_available"] = False
-
-                workflows_info.append(workflow_info)
-
-        except requests.RequestException as e:
-            # If workflow fetching fails, continue without workflows
-            workflows_info = [{"error": f"Failed to fetch workflows: {str(e)}"}]
-
-    # 6) Fetch status checks for the commit
-    status_checks = []
-    if head_sha:
-        try:
-            # Get status checks
-            status_url = (
-                f"https://api.github.com/repos/{owner}/{repo}/commits/{head_sha}/status"
-            )
-            resp = requests.get(status_url, headers=headers)
-            resp.raise_for_status()
-            status_data = resp.json()
-
-            overall_status = {
-                "state": status_data.get("state"),  # pending, success, error, failure
-                "total_count": status_data.get("total_count"),
-            }
-
-            status_checks.append({"overall": overall_status})
-
-            # Get individual status checks
-            for status in status_data.get("statuses", []):
-                status_checks.append(
-                    {
-                        "context": status.get("context"),
-                        "state": status.get("state"),
-                        "description": status.get("description"),
-                        "target_url": status.get("target_url"),
-                        "created_at": status.get("created_at"),
-                    }
-                )
-
-            # Get check runs (newer status checks API)
-            check_runs_url = f"https://api.github.com/repos/{owner}/{repo}/commits/{head_sha}/check-runs"
-            resp = requests.get(check_runs_url, headers=headers)
-            resp.raise_for_status()
-            check_runs_data = resp.json()
-
-            for check in check_runs_data.get("check_runs", []):
-                status_checks.append(
-                    {
-                        "name": check.get("name"),
-                        "status": check.get("status"),
-                        "conclusion": check.get("conclusion"),
-                        "started_at": check.get("started_at"),
-                        "completed_at": check.get("completed_at"),
-                        "html_url": check.get("html_url"),
-                    }
-                )
-
-        except requests.RequestException:
-            # If status checks fail, continue without them
-            status_checks = [{"error": "Failed to fetch status checks"}]
-
-    payload = {
-        "title": title,
-        "description": description,
-        "status": status_info,
-        "comments": simplify(issue_comments) + simplify(review_comments),
-        "diff": diff_text,
-        "workflows": workflows_info,
-        "status_checks": status_checks,
-    }
-    return yaml.safe_dump(payload, sort_keys=False)

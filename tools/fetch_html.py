@@ -78,12 +78,13 @@ def fetch_html(url: str, page: int = 1, format: str = "md"):
         response = session.get(url, headers=headers, allow_redirects=True, timeout=30.0)
         content_type = response.headers.get("Content-Type", "")
 
+        is_html = re.search(r"text/html", content_type, re.I) is not None
+        is_xhtml = re.search(r"application/xhtml\+xml", content_type, re.I) is not None
+        is_text = re.search(r"text/plain", content_type, re.I) is not None
+
         # Improved content type checking - use regex to match base content type
-        if not (
-            re.search(r"text/html", content_type, re.I)
-            or re.search(r"application/xhtml\+xml", content_type, re.I)
-        ):
-            return f"Error: Unsupported content type: {content_type}. Cannot convert to markdown."
+        if not (is_html or is_xhtml or is_text):
+            return f"Error: Unsupported content type: {content_type}."
 
         # Check if response content appears to be binary/non-text
         try:
@@ -91,40 +92,38 @@ def fetch_html(url: str, page: int = 1, format: str = "md"):
             sample = response.content[:1000]
             sample.decode(response.encoding or "utf-8")
         except UnicodeDecodeError:
-            return "Error: Content appears to be binary data, not text/HTML. Cannot convert to markdown."
+            return "Error: Content appears to be binary data, not text/HTML."
 
-        # Get the text content with proper encoding
-        html_content = response.text
+        content = response.text
+        if not is_text:
+            # Get the text content with proper encoding
 
-        # Check if content is actually HTML (basic validation)
-        if not re.search(r"<html|<body|<div|<p|<h[1-6]|<!DOCTYPE", html_content, re.I):
-            return "Error: Content doesn't appear to be valid HTML. Cannot convert to markdown."
+            # Check if content is actually HTML (basic validation)
+            if not re.search(r"<html|<body|<div|<p|<h[1-6]|<!DOCTYPE", content, re.I):
+                return "Error: Content doesn't appear to be valid HTML. Cannot convert to markdown."
 
-        if format == "md":
+            if format == "md":
 
-            content = markdownify(
-                _clean_html(html_content),
-                convert=[
-                    "a",
-                    "p",
-                    "h1",
-                    "h2",
-                    "h3",
-                    "h4",
-                    "h5",
-                    "h6",
-                    "ul",
-                    "ol",
-                    "li",
-                    "strong",
-                    "em",
-                    "blockquote",
-                    "img",
-                ],
-            )
-
-        else:
-            content = html_content
+                content = markdownify(
+                    _clean_html(content),
+                    convert=[
+                        "a",
+                        "p",
+                        "h1",
+                        "h2",
+                        "h3",
+                        "h4",
+                        "h5",
+                        "h6",
+                        "ul",
+                        "ol",
+                        "li",
+                        "strong",
+                        "em",
+                        "blockquote",
+                        "img",
+                    ],
+                )
 
         if len(content) <= 10_000:
             return content
